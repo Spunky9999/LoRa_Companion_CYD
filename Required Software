@@ -1,0 +1,17 @@
+Arduino IDE
+NimBLE-Arduino (specifically 2.x, by h2zero) — provides NimBLEDevice.h, NimBLEConnInfo, NimBLEScanCallbacks, and injectPassKey / injectConfirmPasskey.
+TFT_eSPI (by Bodmer) — provides TFT_eSPI.h, display graphics, and tft.getTouch() / tft.setTouch().
+
+Setup Notes for This Sketch
+NimBLE version: Use NimBLE-Arduino 2.x rather than 1.x. Types and callbacks such as NimBLEConnInfo, NimBLEScanCallbacks, and onPassKeyEntry(NimBLEConnInfo&) match the 2.x API.
+
+Display & touch configuration: TFT_eSPI relies on your User_Setup.h (or User_Setup_Select.h) inside the TFT_eSPI library folder to define the driver IC, SPI pins, and touch controller/CS pin for your 480×320 screen (setRotation(1)).
+
+Board & ESP32 core: Select an ESP32 board in Arduino IDE (with the ESP32 Arduino core installed) so analogReadMilliVolts(), analogSetPinAttenuation(), and the Bluetooth stack compile cleanly.
+
+Quick Verification
+Open Arduino IDE → Sketch → Include Library → Manage Libraries...
+
+Install NimBLE-Arduino (2.x) and TFT_eSPI.
+
+Configure your display/touch pins in TFT_eSPI's setup header, pick your ESP32 board, and click Verify to confirm zero missing-header or API-mismatch errors.
