@@ -1,0 +1,1140 @@
+#include <NimBLEDevice.h>
+#include <TFT_eSPI.h>
+
+// --- DISPLAY / TOUCH FALLBACK GUARDS ---
+#ifndef ST7796_DRIVER
+  #define ST7796_DRIVER
+#endif
+
+#ifndef TFT_BL
+  #define TFT_BL 27
+#endif
+
+#ifndef TOUCH_CS
+  #define TOUCH_CS 33
+#endif
+
+// --- USER CONFIG ---
+const char* APP_NAME = "CYD-3.5";
+
+// Channel Range: 1..40 (40 channels), followed by DM contacts
+const uint8_t MIN_CHANNEL = 1;
+const uint8_t MAX_CHANNEL = 40;
+// Keep true if MeshCore channel slots are 0-indexed (CH 1..40 -> slot 0..39).
+// Set false if your firmware expects channel numbers 1..40 directly.
+const bool ZERO_BASED_PROTOCOL_IDX = true;
+
+// Backlight & Screen Timeout Config
+const bool BL_ACTIVE_HIGH = true;
+const unsigned long SCREEN_TIMEOUT_MS = 60000; // 1 minute (0 = never sleep)
+
+// Touch calibration for 3.5" 480x320 landscape (touch CS = 33)
+static uint16_t TOUCH_CAL_DATA[5] = { 300, 3600, 300, 3600, 7 };
+
+// Battery Monitor Config (set BAT_ADC_PIN to your board's sense pin, e.g., 34 or 35, or -1 to disable)
+const int BAT_ADC_PIN = 34;
+const float VOLTAGE_DIVIDER_RATIO = 2.0f; // 2.0 for equal resistors (e.g., 100k + 100k)
+const unsigned long BAT_POLL_MS = 10000;
+const int BAT_WARN_PCT = 25;
+const int BAT_CRIT_PCT = 10;
+
+// Chat History Ring Buffer
+const int MAX_HISTORY_LINES = 20;
+
+// DM targets (replace with your recipients' first 6 public-key bytes)
+struct DmContact {
+  const char* name;
+  uint8_t pubKeyPrefix[6];
+};
+
+DmContact dmContacts[] = {
+  { "Node1", { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 } },
+  { "Node2", { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 } }
+};
+const int NUM_DM_CONTACTS = sizeof(dmContacts) / sizeof(dmContacts[0]);
+
+// MeshCore Nordic UART Service (NUS) UUIDs
+static NimBLEUUID SERVICE_UUID("6E400001-B5A3-F393-E0A9-E50E24DCCA9E");
+static NimBLEUUID CHAR_RX_UUID("6E400002-B5A3-F393-E0A9-E50E24DCCA9E"); // Write to Radio
+static NimBLEUUID CHAR_TX_UUID("6E400003-B5A3-F393-E0A9-E50E24DCCA9E"); // Notify from Radio
+
+// MeshCore Binary Protocol Codes
+#define CMD_APP_START         0x01
+#define CMD_SEND_TXT_MSG      0x02
+#define CMD_SEND_CHANNEL_TXT  0x03
+#define CMD_SYNC_NEXT_MSG     0x0A
+#define CMD_DEVICE_QUERY      0x16
+
+#define RESP_OK               0x00
+#define RESP_ERR              0x01
+#define RESP_SELF_INFO        0x05
+#define RESP_MSG_WAITING      0x07
+#define RESP_CHANNEL_MSG      0x08
+#define RESP_NO_MORE_MSGS     0x0A
+#define RESP_DEVICE_INFO      0x0D
+#define RESP_CONTACT_MSG_V3   0x10
+#define PUSH_MSG_WAITING      0x83
+
+struct HistoryEntry {
+  String text;
+  uint16_t color;
+};
+
+TFT_eSPI tft = TFT_eSPI();
+NimBLEAddress targetAddr;
+bool hasTargetAddr = false;
+NimBLEClient* pClient = nullptr;
+NimBLERemoteCharacteristic* pRxChar = nullptr;
+NimBLERemoteCharacteristic* pTxChar = nullptr;
+
+// Deferred flags updated from callbacks and handled safely in loop()
+volatile bool doConnect = false;
+volatile bool needRescan = false;
+volatile bool isConnected = false;
+volatile bool syncRequested = false;
+volatile bool bleDisconnectedEvent = false;
+volatile bool bleAuthCompleteEvent = false;
+volatile bool bleAuthEncrypted = false;
+int cursorY = 44;
+
+bool screenAwake = true;
+unsigned long lastActivityMs = 0;
+
+unsigned long lastBatReadMs = 0;
+int cachedBatPct = -1;
+bool lowBatAlertShown = false;
+
+HistoryEntry historyBuf[MAX_HISTORY_LINES];
+int historyCount = 0;
+int historyHead = 0;
+
+// Routing State: MIN_CHANNEL..MAX_CHANNEL (1..40) = Channel, DM_ROUTE_MODE = DM mode
+const uint8_t DM_ROUTE_MODE = MAX_CHANNEL + 1;
+uint8_t routeMode = MIN_CHANNEL;
+int activeDmIdx = 0;
+
+// Deferred RX message buffer (drawn safely in loop())
+volatile bool hasPendingRxMsg = false;
+String pendingRxTag = "";
+String pendingRxMsg = "";
+
+// Screen Mode & Keyboard State
+bool keyboardMode = false;
+bool channelPickerMode = false;
+bool returnToKeyboardAfterPick = false;
+bool symbolLayer = false;
+String draftMsg = "";
+String typedChannelStr = "";
+
+// Random / Interactive PIN Pairing State
+volatile bool pendingPinEntry = false;
+bool pinUiDrawn = false;
+uint16_t pendingConnHandle = BLE_HS_CONN_HANDLE_NONE;
+String enteredPinStr = "";
+
+// Keyboard Layers
+const char* ALPHA_ROWS[3] = {
+  "QWERTYUIOP",
+  "ASDFGHJKL",
+  "ZXCVBNM"
+};
+
+const char* SYM_ROWS[3] = {
+  "1234567890",
+  "!?.:-/@+",
+  ",;()[]="
+};
+
+uint8_t channelToProtocolIdx(uint8_t chNum) {
+  if (chNum < MIN_CHANNEL) chNum = MIN_CHANNEL;
+  if (chNum > MAX_CHANNEL) chNum = MAX_CHANNEL;
+  return ZERO_BASED_PROTOCOL_IDX ? (uint8_t)(chNum - 1) : chNum;
+}
+
+uint8_t protocolIdxToChannel(uint8_t protoIdx) {
+  if (ZERO_BASED_PROTOCOL_IDX) {
+    uint8_t ch = (uint8_t)(protoIdx + 1);
+    if (ch < MIN_CHANNEL) return MIN_CHANNEL;
+    if (ch > MAX_CHANNEL) return MAX_CHANNEL;
+    return ch;
+  }
+  if (protoIdx < MIN_CHANNEL) return MIN_CHANNEL;
+  if (protoIdx > MAX_CHANNEL) return MAX_CHANNEL;
+  return protoIdx;
+}
+
+String targetLabel() {
+  if (routeMode <= MAX_CHANNEL) {
+    return "CH " + String(routeMode);
+  }
+  if (NUM_DM_CONTACTS > 0) {
+    return "DM:" + String(dmContacts[activeDmIdx].name);
+  }
+  return "CH " + String(MIN_CHANNEL);
+}
+
+// Forward declarations
+void drawHeader(const String& status, uint16_t bgColor);
+void drawButtons();
+void drawLogLine(const String& text, uint16_t color);
+void logToScreen(const String& text, uint16_t color = TFT_WHITE, bool recordHistory = true);
+void replayHistory();
+void drawKeyboardScreen();
+void drawChannelPicker();
+void drawPinPad();
+void redrawMainScreen();
+int readBatteryPercent();
+uint16_t batteryTextColor();
+void setBacklight(bool on);
+void wakeScreen(bool redraw);
+void sleepScreen();
+
+// --- BACKLIGHT & POWER MANAGEMENT ---
+void setBacklight(bool on) {
+#if defined(TFT_BL) && (TFT_BL >= 0)
+  digitalWrite(TFT_BL, (on == BL_ACTIVE_HIGH) ? HIGH : LOW);
+#endif
+}
+
+void wakeScreen(bool redraw) {
+  lastActivityMs = millis();
+  if (!screenAwake) {
+    screenAwake = true;
+    setBacklight(true);
+    if (redraw) {
+      if (pendingPinEntry) {
+        pinUiDrawn = false;
+      } else if (channelPickerMode) {
+        drawChannelPicker();
+      } else if (keyboardMode) {
+        drawKeyboardScreen();
+      } else {
+        redrawMainScreen();
+      }
+    }
+  }
+}
+
+void sleepScreen() {
+  if (screenAwake) {
+    screenAwake = false;
+    setBacklight(false);
+  }
+}
+
+// --- BATTERY READING ---
+int readBatteryPercent() {
+  if (BAT_ADC_PIN < 0) return -1;
+
+  uint32_t sumMv = 0;
+  const int samples = 16;
+  for (int i = 0; i < samples; i++) {
+    sumMv += analogReadMilliVolts(BAT_ADC_PIN);
+  }
+  float batVolts = ((float)sumMv / samples / 1000.0f) * VOLTAGE_DIVIDER_RATIO;
+
+  float pct = (batVolts - 3.30f) / (4.20f - 3.30f) * 100.0f;
+  if (pct < 0.0f) pct = 0.0f;
+  if (pct > 100.0f) pct = 100.0f;
+  return (int)(pct + 0.5f);
+}
+
+uint16_t batteryTextColor() {
+  if (cachedBatPct <= BAT_CRIT_PCT) return TFT_RED;
+  if (cachedBatPct <= BAT_WARN_PCT) return TFT_YELLOW;
+  return TFT_WHITE;
+}
+
+// --- UI DRAWING ---
+void drawHeader(const String& status, uint16_t bgColor) {
+  tft.fillRect(0, 0, 480, 36, bgColor);
+  tft.setTextColor(TFT_WHITE, bgColor);
+  tft.setTextFont(2);
+  tft.setCursor(10, 10);
+  tft.print("MeshCore | " + status + " | " + targetLabel());
+
+  if (cachedBatPct >= 0) {
+    String batStr = "BATT " + String(cachedBatPct) + "%";
+    int textW = tft.textWidth(batStr, 2);
+    tft.setTextColor(batteryTextColor(), bgColor);
+    tft.setCursor(470 - textW, 10);
+    tft.print(batStr);
+  }
+}
+
+void drawButtons() {
+  tft.fillRoundRect(8, 278, 148, 38, 6, TFT_BLUE);
+  tft.setTextColor(TFT_WHITE, TFT_BLUE);
+  tft.setTextFont(2);
+  tft.setCursor(42, 290);
+  tft.print("SYNC MSGS");
+
+  tft.fillRoundRect(166, 278, 148, 38, 6, TFT_MAROON);
+  tft.setTextColor(TFT_WHITE, TFT_MAROON);
+  tft.setCursor(184, 290);
+  tft.print("MODE:" + targetLabel());
+
+  tft.fillRoundRect(324, 278, 148, 38, 6, TFT_DARKGREEN);
+  tft.setTextColor(TFT_WHITE, TFT_DARKGREEN);
+  tft.setCursor(356, 290);
+  tft.print("KEYBOARD");
+}
+
+void drawDraftBox() {
+  tft.fillRect(0, 0, 480, 40, TFT_NAVY);
+  tft.setTextColor(TFT_WHITE, TFT_NAVY);
+  tft.setTextFont(2);
+  tft.setCursor(10, 12);
+  String shown = draftMsg;
+  if (shown.length() > 28) {
+    shown = shown.substring(shown.length() - 28);
+  }
+  tft.print("[" + targetLabel() + "] " + shown + "_");
+}
+
+void drawRowKeys(const char* keys, int count, int startX, int yPos) {
+  for (int i = 0; i < count; i++) {
+    int bx = startX + i * 47;
+    tft.fillRoundRect(bx, yPos, 43, 56, 4, TFT_DARKGREY);
+    tft.setTextColor(TFT_WHITE, TFT_DARKGREY);
+    tft.setTextFont(2);
+    tft.setCursor(bx + 16, yPos + 20);
+    tft.print(keys[i]);
+  }
+}
+
+void drawKeyboardScreen() {
+  keyboardMode = true;
+  channelPickerMode = false;
+  tft.fillScreen(TFT_BLACK);
+  drawDraftBox();
+
+  const char* const* rows = symbolLayer ? SYM_ROWS : ALPHA_ROWS;
+  drawRowKeys(rows[0], 10, 6, 46);
+  drawRowKeys(rows[1], symbolLayer ? 8 : 9, 28, 110);
+  drawRowKeys(rows[2], symbolLayer ? 7 : 7, 75, 174);
+
+  // Bottom Action Bar (Y: 244..314)
+  tft.fillRoundRect(6, 244, 78, 68, 5, TFT_MAROON);
+  tft.setTextColor(TFT_WHITE, TFT_MAROON);
+  tft.setTextFont(2);
+  tft.setCursor(22, 270);
+  tft.print("BACK");
+
+  tft.fillRoundRect(90, 244, 78, 68, 5, TFT_NAVY);
+  tft.setTextColor(TFT_WHITE, TFT_NAVY);
+  tft.setCursor(106, 270);
+  tft.print(symbolLayer ? "ABC" : "123");
+
+  tft.fillRoundRect(174, 244, 114, 68, 5, TFT_DARKGREY);
+  tft.setTextColor(TFT_WHITE, TFT_DARKGREY);
+  tft.setCursor(204, 270);
+  tft.print("SPACE");
+
+  tft.fillRoundRect(294, 244, 84, 68, 5, TFT_BLUE);
+  tft.setTextColor(TFT_WHITE, TFT_BLUE);
+  tft.setCursor(316, 270);
+  tft.print("CHAT");
+
+  tft.fillRoundRect(384, 244, 90, 68, 5, TFT_DARKGREEN);
+  tft.setTextColor(TFT_WHITE, TFT_DARKGREEN);
+  tft.setCursor(406, 270);
+  tft.print("SEND");
+}
+
+void drawChannelPicker() {
+  channelPickerMode = true;
+  tft.fillScreen(TFT_BLACK);
+  drawHeader("Enter CH 1-40", TFT_NAVY);
+
+  // Active target + typed buffer readout (Y: 42..72)
+  tft.setTextColor(TFT_YELLOW, TFT_BLACK);
+  tft.setTextFont(2);
+  tft.setCursor(12, 46);
+  tft.print("Active: " + targetLabel() + "   Type CH (1-40): ");
+  tft.setTextColor(TFT_CYAN, TFT_BLACK);
+  tft.print(typedChannelStr.length() > 0 ? typedChannelStr : "_");
+
+  // Quick preset row (Y: 74..114): 1, 10, 20, 30, 40, DM
+  const char* presets[6] = { "1", "10", "20", "30", "40", "DM" };
+  for (int i = 0; i < 6; i++) {
+    int bx = 10 + i * 78;
+    uint16_t col = (i == 5) ? TFT_PURPLE : TFT_NAVY;
+    tft.fillRoundRect(bx, 74, 72, 38, 5, col);
+    tft.setTextColor(TFT_WHITE, col);
+    tft.setTextFont(2);
+    tft.setCursor(bx + 24, 86);
+    tft.print(presets[i]);
+  }
+
+  // Number pad 0..9 in 2 rows of 5 (Y: 120..254)
+  for (int i = 0; i < 10; i++) {
+    int col = i % 5;
+    int row = i / 5;
+    int bx = 10 + col * 93;
+    int by = 120 + row * 68;
+    tft.fillRoundRect(bx, by, 86, 60, 5, TFT_DARKGREY);
+    tft.setTextColor(TFT_WHITE, TFT_DARKGREY);
+    tft.setTextFont(4);
+    tft.setCursor(bx + 34, by + 18);
+    tft.print(i);
+  }
+
+  // Bottom action bar (Y: 262..314): CLR, PREV, NEXT, SET/DONE
+  tft.fillRoundRect(10, 262, 102, 50, 5, TFT_MAROON);
+  tft.setTextColor(TFT_WHITE, TFT_MAROON);
+  tft.setTextFont(2);
+  tft.setCursor(44, 280);
+  tft.print("CLR");
+
+  tft.fillRoundRect(120, 262, 102, 50, 5, TFT_BLUE);
+  tft.setTextColor(TFT_WHITE, TFT_BLUE);
+  tft.setCursor(152, 280);
+  tft.print("PREV");
+
+  tft.fillRoundRect(230, 262, 102, 50, 5, TFT_BLUE);
+  tft.setTextColor(TFT_WHITE, TFT_BLUE);
+  tft.setCursor(262, 280);
+  tft.print("NEXT");
+
+  tft.fillRoundRect(340, 262, 130, 50, 5, TFT_DARKGREEN);
+  tft.setTextColor(TFT_WHITE, TFT_DARKGREEN);
+  tft.setCursor(378, 280);
+  tft.print(typedChannelStr.length() > 0 ? "SET CH" : "DONE");
+}
+
+void drawLogLine(const String& text, uint16_t color) {
+  if (pendingPinEntry || keyboardMode || channelPickerMode) return;
+  if (cursorY > 256) {
+    tft.fillRect(0, 38, 480, 236, TFT_BLACK);
+    cursorY = 44;
+  }
+  tft.setTextColor(color, TFT_BLACK);
+  tft.setTextFont(2);
+  tft.setCursor(8, cursorY);
+  tft.println(text);
+  cursorY += 20;
+}
+
+void logToScreen(const String& text, uint16_t color, bool recordHistory) {
+  Serial.println(text);
+  if (recordHistory) {
+    historyBuf[historyHead] = { text, color };
+    historyHead = (historyHead + 1) % MAX_HISTORY_LINES;
+    if (historyCount < MAX_HISTORY_LINES) {
+      historyCount++;
+    }
+  }
+  drawLogLine(text, color);
+}
+
+void replayHistory() {
+  int startIdx = (historyHead - historyCount + MAX_HISTORY_LINES) % MAX_HISTORY_LINES;
+  for (int i = 0; i < historyCount; i++) {
+    int idx = (startIdx + i) % MAX_HISTORY_LINES;
+    drawLogLine(historyBuf[idx].text, historyBuf[idx].color);
+  }
+}
+
+void drawPinPad() {
+  tft.fillScreen(TFT_BLACK);
+  drawHeader("PIN", TFT_MAROON);
+
+  tft.setTextColor(TFT_YELLOW, TFT_BLACK);
+  tft.setTextFont(2);
+  tft.setCursor(12, 44);
+  tft.print("PIN on Heltec OLED: ");
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  tft.print(enteredPinStr);
+
+  for (int i = 0; i < 10; i++) {
+    int col = i % 5;
+    int row = i / 5;
+    int bx = 12 + col * 92;
+    int by = 72 + row * 82;
+    tft.fillRoundRect(bx, by, 84, 70, 6, TFT_DARKGREY);
+    tft.setTextColor(TFT_WHITE, TFT_DARKGREY);
+    tft.setTextFont(4);
+    tft.setCursor(bx + 34, by + 22);
+    tft.print(i);
+  }
+
+  tft.fillRoundRect(12, 256, 220, 56, 6, TFT_MAROON);
+  tft.setTextColor(TFT_WHITE, TFT_MAROON);
+  tft.setTextFont(4);
+  tft.setCursor(95, 272);
+  tft.print("CLR");
+
+  tft.fillRoundRect(248, 256, 220, 56, 6, TFT_DARKGREEN);
+  tft.setTextColor(TFT_WHITE, TFT_DARKGREEN);
+  tft.setTextFont(4);
+  tft.setCursor(340, 272);
+  tft.print("OK");
+}
+
+void redrawMainScreen() {
+  keyboardMode = false;
+  channelPickerMode = false;
+  tft.fillScreen(TFT_BLACK);
+  drawHeader(isConnected ? "Connected" : "Scanning...", isConnected ? TFT_DARKGREEN : TFT_NAVY);
+  drawButtons();
+  cursorY = 44;
+  replayHistory();
+}
+
+void refreshTargetDisplay() {
+  if (channelPickerMode) {
+    drawChannelPicker();
+  } else if (keyboardMode) {
+    drawDraftBox();
+  } else {
+    drawHeader(isConnected ? "Connected" : "Scanning...", isConnected ? TFT_DARKGREEN : TFT_NAVY);
+    drawButtons();
+  }
+}
+
+void setChannelTarget(int ch) {
+  if (ch < (int)MIN_CHANNEL) ch = (int)MIN_CHANNEL;
+  if (ch > (int)MAX_CHANNEL) ch = (int)MAX_CHANNEL;
+  routeMode = (uint8_t)ch;
+  typedChannelStr = "";
+  refreshTargetDisplay();
+}
+
+void stepChannelTarget(int delta) {
+  int nextCh = (routeMode <= MAX_CHANNEL)
+    ? ((int)routeMode + delta)
+    : (delta >= 0 ? (int)MIN_CHANNEL : (int)MAX_CHANNEL);
+  setChannelTarget(nextCh);
+}
+
+void selectDmTarget() {
+  if (NUM_DM_CONTACTS <= 0) return;
+  if (routeMode == DM_ROUTE_MODE) {
+    activeDmIdx = (activeDmIdx + 1) % NUM_DM_CONTACTS;
+  } else {
+    routeMode = DM_ROUTE_MODE;
+    activeDmIdx = 0;
+  }
+  typedChannelStr = "";
+  refreshTargetDisplay();
+}
+
+void cycleRouteTarget() {
+  if (routeMode < MAX_CHANNEL) {
+    routeMode++;
+  } else if (routeMode == MAX_CHANNEL) {
+    if (NUM_DM_CONTACTS > 0) {
+      routeMode = DM_ROUTE_MODE;
+      activeDmIdx = 0;
+    } else {
+      routeMode = MIN_CHANNEL;
+    }
+  } else {
+    activeDmIdx++;
+    if (activeDmIdx >= NUM_DM_CONTACTS) {
+      activeDmIdx = 0;
+      routeMode = MIN_CHANNEL;
+    }
+  }
+  typedChannelStr = "";
+  refreshTargetDisplay();
+}
+
+void submitPasskey(uint32_t pinVal) {
+  if (pClient != nullptr && pClient->isConnected()) {
+    NimBLEConnInfo connInfo = pClient->getConnInfo();
+    NimBLEDevice::injectPassKey(connInfo, pinVal);
+  }
+  pendingPinEntry = false;
+  pinUiDrawn = false;
+  pendingConnHandle = BLE_HS_CONN_HANDLE_NONE;
+  redrawMainScreen();
+  logToScreen("Sent PIN: " + String(pinVal), TFT_CYAN);
+}
+
+// --- MESHCORE COMMANDS ---
+void sendCommand(const uint8_t* data, size_t len) {
+  if (isConnected && pRxChar) {
+    pRxChar->writeValue(data, len, false);
+  }
+}
+
+void sendAppStart() {
+  uint8_t buf[32] = {0};
+  buf[0] = CMD_APP_START;
+  size_t nameLen = strlen(APP_NAME);
+  memcpy(&buf[8], APP_NAME, nameLen);
+  sendCommand(buf, 8 + nameLen);
+}
+
+void requestNextMessage() {
+  uint8_t cmd = CMD_SYNC_NEXT_MSG;
+  sendCommand(&cmd, 1);
+}
+
+void sendChannelText(uint8_t channelNum, const String& msg) {
+  if (msg.length() == 0 || channelNum < MIN_CHANNEL || channelNum > MAX_CHANNEL) return;
+  uint8_t protoIdx = channelToProtocolIdx(channelNum);
+
+  uint8_t buf[160] = {0};
+  buf[0] = CMD_SEND_CHANNEL_TXT;
+  buf[1] = 0x00;
+  buf[2] = protoIdx;
+  uint32_t ts = millis() / 1000;
+  memcpy(&buf[3], &ts, 4);
+
+  size_t msgLen = min((size_t)msg.length(), sizeof(buf) - 7);
+  memcpy(&buf[7], msg.c_str(), msgLen);
+  sendCommand(buf, 7 + msgLen);
+  Serial.printf("[TX CH %u (idx %u)] %s\n", channelNum, protoIdx, msg.c_str());
+}
+
+void sendDirectText(int contactIdx, const String& msg) {
+  if (msg.length() == 0 || contactIdx < 0 || contactIdx >= NUM_DM_CONTACTS) return;
+  uint8_t buf[160] = {0};
+  buf[0] = CMD_SEND_TXT_MSG;
+  buf[1] = 0x00; // Direct text
+  buf[2] = 0x00; // Attempt 0
+  uint32_t ts = millis() / 1000;
+  memcpy(&buf[3], &ts, 4);
+  memcpy(&buf[7], dmContacts[contactIdx].pubKeyPrefix, 6);
+
+  size_t msgLen = min((size_t)msg.length(), sizeof(buf) - 13);
+  memcpy(&buf[13], msg.c_str(), msgLen);
+  sendCommand(buf, 13 + msgLen);
+  Serial.println("[TX DM:" + String(dmContacts[contactIdx].name) + "] " + msg);
+}
+
+void sendCurrentDraft(const String& msg) {
+  if (routeMode <= MAX_CHANNEL) {
+    sendChannelText(routeMode, msg);
+  } else {
+    sendDirectText(activeDmIdx, msg);
+  }
+}
+
+// --- INCOMING PACKET HANDLER (FLAGS/DATA ONLY - NO TFT CALLS INSIDE CALLBACK) ---
+void notifyCallback(NimBLERemoteCharacteristic* pChar, uint8_t* pData, size_t length, bool isNotify) {
+  if (length == 0) return;
+  uint8_t code = pData[0];
+
+  if (code == RESP_SELF_INFO || code == RESP_DEVICE_INFO ||
+      code == PUSH_MSG_WAITING || code == RESP_MSG_WAITING) {
+    syncRequested = true;
+  } else if (code == RESP_CHANNEL_MSG && length > 8) {
+    String msg = "";
+    for (size_t i = 8; i < length; i++) {
+      if (pData[i] >= 32 && pData[i] <= 126) msg += (char)pData[i];
+    }
+    uint8_t rxCh = protocolIdxToChannel(pData[1]);
+    pendingRxTag = "CH " + String(rxCh);
+    pendingRxMsg = msg;
+    hasPendingRxMsg = true;
+    syncRequested = true;
+  } else if (code == RESP_CONTACT_MSG_V3 && length > 14) {
+    String msg = "";
+    for (size_t i = 14; i < length; i++) {
+      if (pData[i] >= 32 && pData[i] <= 126) msg += (char)pData[i];
+    }
+    char hexTag[16];
+    snprintf(hexTag, sizeof(hexTag), "DM:%02X%02X", pData[8], pData[9]);
+    pendingRxTag = String(hexTag);
+    pendingRxMsg = msg;
+    hasPendingRxMsg = true;
+    syncRequested = true;
+  } else {
+    Serial.printf("RX Code: 0x%02X (len %d)\n", code, length);
+  }
+}
+
+// --- NIMBLE 2.5.2 CLIENT CALLBACKS (FLAGS ONLY - NO TFT CALLS) ---
+class ClientCallbacks : public NimBLEClientCallbacks {
+  void onConnect(NimBLEClient* client) override {
+    Serial.println("BLE Connected");
+  }
+  void onDisconnect(NimBLEClient* client, int reason) override {
+    Serial.printf("BLE Disconnected (reason %d)\n", reason);
+    isConnected = false;
+    pendingPinEntry = false;
+    pinUiDrawn = false;
+    pendingConnHandle = BLE_HS_CONN_HANDLE_NONE;
+    bleDisconnectedEvent = true;
+  }
+  void onPassKeyEntry(NimBLEConnInfo& connInfo) override {
+    Serial.println("Random PIN requested! Enter PIN on CYD screen or Serial Monitor.");
+    pendingConnHandle = connInfo.getConnHandle();
+    enteredPinStr = "";
+    pinUiDrawn = false;
+    pendingPinEntry = true;
+  }
+  void onConfirmPasskey(NimBLEConnInfo& connInfo, uint32_t pass_key) override {
+    Serial.printf("Confirm passkey: %06u\n", pass_key);
+    NimBLEDevice::injectConfirmPasskey(connInfo, true);
+  }
+  void onAuthenticationComplete(NimBLEConnInfo& connInfo) override {
+    pendingPinEntry = false;
+    pinUiDrawn = false;
+    pendingConnHandle = BLE_HS_CONN_HANDLE_NONE;
+    bleAuthEncrypted = connInfo.isEncrypted();
+    bleAuthCompleteEvent = true;
+  }
+};
+
+static ClientCallbacks clientCallbacks;
+
+// --- NIMBLE 2.5.2 SCAN CALLBACKS (FLAGS ONLY) ---
+class ScanCallbacks : public NimBLEScanCallbacks {
+  void onResult(const NimBLEAdvertisedDevice* advertisedDevice) override {
+    if (!doConnect && !isConnected && advertisedDevice->isAdvertisingService(SERVICE_UUID)) {
+      targetAddr = advertisedDevice->getAddress();
+      hasTargetAddr = true;
+      doConnect = true;
+    }
+  }
+  void onScanEnd(const NimBLEScanResults& results, int reason) override {
+    if (!doConnect && !isConnected && !pendingPinEntry) {
+      needRescan = true;
+    }
+  }
+};
+
+static ScanCallbacks scanCallbacks;
+
+bool connectToHeltec() {
+  if (!hasTargetAddr) return false;
+
+  if (pClient == nullptr) {
+    pClient = NimBLEDevice::createClient();
+    pClient->setClientCallbacks(&clientCallbacks, false);
+  }
+
+  Serial.println("Connecting to Heltec V4...");
+  if (!pClient->connect(targetAddr)) {
+    Serial.println("pClient->connect() failed");
+    return false;
+  }
+
+  for (int i = 0; i < 20 && pClient->isConnected() && !pendingPinEntry; i++) {
+    delay(50);
+  }
+
+  if (!pClient->isConnected()) {
+    Serial.println("Disconnected right after connect");
+    return false;
+  }
+
+  if (!pendingPinEntry && !pClient->getConnInfo().isEncrypted()) {
+    Serial.println("Requesting security/encryption...");
+    pClient->secureConnection(true);
+    for (int i = 0; i < 20 && pClient->isConnected() && !pendingPinEntry; i++) {
+      delay(50);
+    }
+  }
+
+  if (pendingPinEntry) {
+    return true;
+  }
+
+  if (!pClient->isConnected()) {
+    Serial.println("Disconnected during security setup");
+    return false;
+  }
+
+  NimBLERemoteService* pService = pClient->getService(SERVICE_UUID);
+  if (!pService) {
+    Serial.println("NUS service not found");
+    pClient->disconnect();
+    return false;
+  }
+
+  pRxChar = pService->getCharacteristic(CHAR_RX_UUID);
+  pTxChar = pService->getCharacteristic(CHAR_TX_UUID);
+  if (!pRxChar || !pTxChar) {
+    Serial.println("NUS RX/TX characteristics not found");
+    pClient->disconnect();
+    return false;
+  }
+
+  if (pTxChar->canNotify()) {
+    pTxChar->subscribe(true, notifyCallback);
+  }
+
+  isConnected = true;
+  redrawMainScreen();
+  logToScreen("Connected to Heltec V4!", TFT_GREEN, false);
+  delay(100);
+  sendAppStart();
+  return true;
+}
+
+void handleChannelPickerTouch(uint16_t tx, uint16_t ty) {
+  // Preset row (Y: 74..112): 1, 10, 20, 30, 40, DM
+  if (ty >= 74 && ty <= 112) {
+    for (int i = 0; i < 6; i++) {
+      int bx = 10 + i * 78;
+      if (tx >= bx && tx <= bx + 72) {
+        if (i == 0) setChannelTarget(1);
+        else if (i == 1) setChannelTarget(10);
+        else if (i == 2) setChannelTarget(20);
+        else if (i == 3) setChannelTarget(30);
+        else if (i == 4) setChannelTarget(40);
+        else if (i == 5) selectDmTarget();
+        delay(200);
+        return;
+      }
+    }
+  }
+
+  // Keypad 0..9 in 2 rows of 5 (Y: 120..248)
+  for (int i = 0; i < 10; i++) {
+    int col = i % 5;
+    int row = i / 5;
+    int bx = 10 + col * 93;
+    int by = 120 + row * 68;
+    if (tx >= bx && tx <= bx + 86 && ty >= by && ty <= by + 60) {
+      if (typedChannelStr.length() < 3) {
+        typedChannelStr += String(i);
+        drawChannelPicker();
+      }
+      delay(200);
+      return;
+    }
+  }
+
+  // Bottom bar (Y: 262..312): CLR, PREV, NEXT, SET CH / DONE
+  if (ty >= 262 && ty <= 312) {
+    if (tx >= 10 && tx <= 112) {
+      typedChannelStr = "";
+      drawChannelPicker();
+      delay(200);
+      return;
+    }
+    if (tx >= 120 && tx <= 222) {
+      stepChannelTarget(-1);
+      delay(180);
+      return;
+    }
+    if (tx >= 230 && tx <= 332) {
+      stepChannelTarget(1);
+      delay(180);
+      return;
+    }
+    if (tx >= 340 && tx <= 470) {
+      if (typedChannelStr.length() > 0) {
+        setChannelTarget(typedChannelStr.toInt());
+        delay(200);
+      } else {
+        channelPickerMode = false;
+        if (returnToKeyboardAfterPick) {
+          returnToKeyboardAfterPick = false;
+          drawKeyboardScreen();
+        } else {
+          redrawMainScreen();
+        }
+        delay(220);
+      }
+      return;
+    }
+  }
+}
+
+void handleKeyboardTouch(uint16_t tx, uint16_t ty) {
+  // Tap draft header to open keypad channel/DM picker
+  if (ty < 40) {
+    returnToKeyboardAfterPick = true;
+    keyboardMode = false;
+    typedChannelStr = "";
+    drawChannelPicker();
+    delay(220);
+    return;
+  }
+
+  const char* const* rows = symbolLayer ? SYM_ROWS : ALPHA_ROWS;
+  int row1Count = symbolLayer ? 8 : 9;
+  int row2Count = 7;
+
+  if (ty >= 46 && ty <= 102) {
+    for (int i = 0; i < 10; i++) {
+      int bx = 6 + i * 47;
+      if (tx >= bx && tx <= bx + 43 && draftMsg.length() < 120) {
+        char c = rows[0][i];
+        draftMsg += symbolLayer ? c : (char)tolower(c);
+        drawDraftBox();
+        delay(180);
+        return;
+      }
+    }
+  }
+
+  if (ty >= 110 && ty <= 166) {
+    for (int i = 0; i < row1Count; i++) {
+      int bx = 28 + i * 47;
+      if (tx >= bx && tx <= bx + 43 && draftMsg.length() < 120) {
+        char c = rows[1][i];
+        draftMsg += symbolLayer ? c : (char)tolower(c);
+        drawDraftBox();
+        delay(180);
+        return;
+      }
+    }
+  }
+
+  if (ty >= 174 && ty <= 230) {
+    for (int i = 0; i < row2Count; i++) {
+      int bx = 75 + i * 47;
+      if (tx >= bx && tx <= bx + 43 && draftMsg.length() < 120) {
+        char c = rows[2][i];
+        draftMsg += symbolLayer ? c : (char)tolower(c);
+        drawDraftBox();
+        delay(180);
+        return;
+      }
+    }
+  }
+
+  if (ty >= 244 && ty <= 312) {
+    if (tx >= 6 && tx <= 84) {
+      if (draftMsg.length() > 0) {
+        draftMsg.remove(draftMsg.length() - 1);
+        drawDraftBox();
+      }
+      delay(180);
+      return;
+    }
+    if (tx >= 90 && tx <= 168) {
+      symbolLayer = !symbolLayer;
+      drawKeyboardScreen();
+      delay(200);
+      return;
+    }
+    if (tx >= 174 && tx <= 288) {
+      if (draftMsg.length() < 120) {
+        draftMsg += " ";
+        drawDraftBox();
+      }
+      delay(180);
+      return;
+    }
+    if (tx >= 294 && tx <= 378) {
+      redrawMainScreen();
+      delay(200);
+      return;
+    }
+    if (tx >= 384 && tx <= 474) {
+      if (draftMsg.length() > 0 && isConnected) {
+        String toSend = draftMsg;
+        String tag = "[TX " + targetLabel() + "] ";
+        draftMsg = "";
+        sendCurrentDraft(toSend);
+        redrawMainScreen();
+        logToScreen(tag + toSend, TFT_CYAN);
+      }
+      delay(220);
+      return;
+    }
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+
+#if defined(TFT_BL) && (TFT_BL >= 0)
+  pinMode(TFT_BL, OUTPUT);
+  setBacklight(true);
+#endif
+  screenAwake = true;
+  lastActivityMs = millis();
+
+  if (BAT_ADC_PIN >= 0) {
+    analogSetPinAttenuation(BAT_ADC_PIN, ADC_11db);
+    cachedBatPct = readBatteryPercent();
+    lastBatReadMs = millis();
+  }
+
+  tft.init();
+  tft.setRotation(1); // Landscape 480x320 (ST7796)
+  tft.fillScreen(TFT_BLACK);
+  tft.setTouch(TOUCH_CAL_DATA);
+
+  drawHeader("Scanning...", TFT_NAVY);
+  drawButtons();
+  logToScreen("Searching for MeshCore Heltec V4...", TFT_WHITE, false);
+
+  NimBLEDevice::init("CYD-MeshCore");
+  NimBLEDevice::setSecurityAuth(BLE_SM_PAIR_AUTHREQ_BOND | BLE_SM_PAIR_AUTHREQ_MITM | BLE_SM_PAIR_AUTHREQ_SC);
+  NimBLEDevice::setSecurityIOCap(BLE_HS_IO_KEYBOARD_ONLY);
+
+  NimBLEScan* pScan = NimBLEDevice::getScan();
+  pScan->setScanCallbacks(&scanCallbacks, false);
+  pScan->setActiveScan(true);
+  pScan->start(0, false);
+}
+
+void loop() {
+  if (bleAuthCompleteEvent) {
+    bleAuthCompleteEvent = false;
+    if (bleAuthEncrypted) {
+      Serial.println("BLE Paired & Encrypted!");
+    } else {
+      Serial.println("BLE Pairing failed! Check PIN.");
+    }
+  }
+
+  if (bleDisconnectedEvent) {
+    bleDisconnectedEvent = false;
+    keyboardMode = false;
+    channelPickerMode = false;
+    typedChannelStr = "";
+    if (screenAwake) {
+      drawHeader("Disconnected", TFT_MAROON);
+      drawButtons();
+    }
+  }
+
+  if (pendingPinEntry) {
+    if (!screenAwake) {
+      wakeScreen(false);
+    }
+    if (!pinUiDrawn) {
+      drawPinPad();
+      pinUiDrawn = true;
+    }
+
+    if (Serial.available()) {
+      String line = Serial.readStringUntil('\n');
+      line.trim();
+      if (line.length() > 0) {
+        submitPasskey(line.toInt());
+        return;
+      }
+    }
+
+    uint16_t tx = 0, ty = 0;
+    if (tft.getTouch(&tx, &ty)) {
+      lastActivityMs = millis();
+      for (int i = 0; i < 10; i++) {
+        int col = i % 5;
+        int row = i / 5;
+        int bx = 12 + col * 92;
+        int by = 72 + row * 82;
+        if (tx >= bx && tx <= bx + 84 && ty >= by && ty <= by + 70) {
+          if (enteredPinStr.length() < 6) {
+            enteredPinStr += String(i);
+            drawPinPad();
+          }
+          delay(220);
+        }
+      }
+
+      if (ty >= 256 && ty <= 312 && tx >= 12 && tx <= 232) {
+        enteredPinStr = "";
+        drawPinPad();
+        delay(220);
+      }
+
+      if (ty >= 256 && ty <= 312 && tx >= 248 && tx <= 468 && enteredPinStr.length() > 0) {
+        submitPasskey(enteredPinStr.toInt());
+        delay(250);
+      }
+    }
+    delay(30);
+    return;
+  }
+
+  if (hasPendingRxMsg) {
+    hasPendingRxMsg = false;
+    wakeScreen(true);
+    logToScreen("[RX " + pendingRxTag + "] " + pendingRxMsg, TFT_YELLOW);
+  }
+
+  if (BAT_ADC_PIN >= 0 && millis() - lastBatReadMs >= BAT_POLL_MS) {
+    lastBatReadMs = millis();
+    int newPct = readBatteryPercent();
+    if (newPct != cachedBatPct) {
+      cachedBatPct = newPct;
+      if (screenAwake && !keyboardMode && !channelPickerMode) {
+        drawHeader(isConnected ? "Connected" : "Scanning...",
+                   isConnected ? TFT_DARKGREEN : TFT_NAVY);
+      }
+      if (cachedBatPct >= 0 && cachedBatPct <= 15 && !lowBatAlertShown) {
+        lowBatAlertShown = true;
+        logToScreen("Low battery (" + String(cachedBatPct) + "%)", TFT_RED, false);
+      } else if (cachedBatPct > BAT_WARN_PCT) {
+        lowBatAlertShown = false;
+      }
+    }
+  }
+
+  if (SCREEN_TIMEOUT_MS > 0 && screenAwake && (millis() - lastActivityMs >= SCREEN_TIMEOUT_MS)) {
+    sleepScreen();
+  }
+
+  if (needRescan && !doConnect && !isConnected) {
+    needRescan = false;
+    NimBLEDevice::getScan()->start(0, false);
+  }
+
+  if (doConnect && !pendingPinEntry) {
+    doConnect = false;
+    NimBLEDevice::getScan()->stop();
+    logToScreen("Found Heltec V4! Pairing...", TFT_CYAN, false);
+    if (!connectToHeltec()) {
+      drawHeader("Failed - Retrying", TFT_MAROON);
+      logToScreen("Connection failed. Rescanning...", TFT_RED, false);
+      needRescan = true;
+    }
+  }
+
+  if (isConnected && !pendingPinEntry && (pClient == nullptr || !pClient->isConnected())) {
+    isConnected = false;
+    keyboardMode = false;
+    channelPickerMode = false;
+    typedChannelStr = "";
+    drawHeader("Disconnected", TFT_MAROON);
+    logToScreen("Lost BLE link. Rescanning...", TFT_RED, false);
+    needRescan = true;
+  }
+
+  if (isConnected && syncRequested) {
+    syncRequested = false;
+    requestNextMessage();
+  }
+
+  uint16_t x = 0, y = 0;
+  if (tft.getTouch(&x, &y)) {
+    if (!screenAwake) {
+      wakeScreen(true);
+      delay(250);
+      return;
+    }
+    lastActivityMs = millis();
+
+    if (channelPickerMode) {
+      handleChannelPickerTouch(x, y);
+    } else if (keyboardMode) {
+      handleKeyboardTouch(x, y);
+    } else if (y < 36) {
+      returnToKeyboardAfterPick = false;
+      typedChannelStr = "";
+      drawChannelPicker();
+      delay(220);
+    } else if (y >= 278 && y <= 316) {
+      if (x >= 8 && x <= 156 && isConnected) {
+        logToScreen("Manual sync requested...", TFT_LIGHTGREY, false);
+        requestNextMessage();
+        delay(300);
+      } else if (x >= 166 && x <= 314) {
+        cycleRouteTarget();
+        delay(220);
+      } else if (x >= 324 && x <= 472 && isConnected) {
+        keyboardMode = true;
+        symbolLayer = false;
+        drawKeyboardScreen();
+        delay(250);
+      }
+    }
+  }
+
+  delay(50);
+}
